@@ -238,7 +238,8 @@ platform_do_upgrade() {
 	glinet,gl-axt1800|\
 	netgear,rbr350|\
 	netgear,rbs350|\
-	netgear,wax214)
+	netgear,wax214|\
+	wf,hr6001)
 		nand_do_upgrade "$1"
 		;;
 	qihoo,360v6)
