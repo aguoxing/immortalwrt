@@ -13,7 +13,7 @@ index eb9d532..680a662 100755
      local modem_root="${modem_path:-}"
      [ -n "$modem_root" ] || {
 diff --git a/application/qmodem/files/usr/share/qmodem/modem_dial.sh b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
-index 307b6ca..7c027bb 100755
+index 307b6ca..2c103e3 100755
 --- a/application/qmodem/files/usr/share/qmodem/modem_dial.sh
 +++ b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
 @@ -756,6 +756,11 @@ set_if()
@@ -36,12 +36,13 @@ index 307b6ca..7c027bb 100755
  
      #set led
      set_led "net" $modem_config $set_modem_netcard
-@@ -951,6 +957,17 @@ set_if()
+@@ -951,6 +957,18 @@ set_if()
      else
          uci set network.${interface_name}.ifname="${target_netcard}"
          uci set network.${interface_name}.device="${target_netcard}"
 +        if [ "$driver" = "ppp" ]; then
 +            uci del network.${interface_name}.ifname 2>/dev/null
++            uci set network.${interface_name}.auto="0"
 +            uci set network.${interface_name}.connect="/tmp/qmodem-${modem_config}-connect"
 +            uci set network.${interface_name}.pppd_options="115200"
 +            uci set network.${interface_name}.pppname="ppp0"
@@ -54,7 +55,7 @@ index 307b6ca..7c027bb 100755
          uci set network.${interface_name}.modem_config="${modem_config}"
          if [ "$env4" -eq 1 ];then
              uci set network.${interface_name}.proto="${proto}"
-@@ -1077,6 +1094,9 @@ dial(){
+@@ -1077,6 +1095,9 @@ dial(){
          "mhi")
              mhi_dial
              ;;
@@ -64,7 +65,7 @@ index 307b6ca..7c027bb 100755
          "ncm")
              at_dial_monitor
              ;;
-@@ -1197,10 +1217,60 @@ hang()
+@@ -1197,10 +1218,60 @@ hang()
          "mhi")
              wwan_hang || return 1
              ;;
