@@ -27,3 +27,9 @@
     # QMI 不通时切 PPP：
     uci set qmodem.3_1.force_driver='ppp'
     uci commit qmodem && /etc/init.d/qmodem_network restart
+
+## 刷完即用（无需手敲 uci）
+
+`modem_hook.sh` 的 `post_init` 分支对 `name=gm801` 的 section 自动补：
+`force_driver=ppp`、`pdp_type=ip`、`apn=ctnet`（仅当尚未设置时不覆盖）。
+所以 sysupgrade -n 之后，模组一被扫到就会按 PPP 拨号；`3_1v6` 也不再创建。

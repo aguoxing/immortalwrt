@@ -126,6 +126,26 @@ index 307b6ca..2c103e3 100755
  mbim_dial(){
      if [ -z "$apn" ];then
          apn="auto"
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_hook.sh b/application/qmodem/files/usr/share/qmodem/modem_hook.sh
+index a08c666..a6f0007 100755
+--- a/application/qmodem/files/usr/share/qmodem/modem_hook.sh
++++ b/application/qmodem/files/usr/share/qmodem/modem_hook.sh
+@@ -10,6 +10,15 @@ case $init_type in
+         # pre-add at commands
+         cfg_prefix="post_init"
+         debug_subject="post_init"
++        # ---- hh500v-01 board defaults: GM801(305a:1421) USB QMI 无响应，默认走 PPP ----
++        if [ "$(uci -q get "qmodem.$config_section.name")" = "gm801" ] &&
++           [ -z "$(uci -q get "qmodem.$config_section.force_driver")" ]; then
++            uci set "qmodem.$config_section.force_driver=ppp"
++            uci set "qmodem.$config_section.pdp_type=ip"
++            [ -n "$(uci -q get "qmodem.$config_section.apn")" ] ||
++                uci set "qmodem.$config_section.apn=ctnet"
++            uci commit qmodem
++        fi
+ 		if [ -x /usr/sbin/qmodem-settings ]; then
+ 			use_ubus=$(uci -q get "qmodem.$config_section.use_ubus")
+ 			use_ubus=${use_ubus:-1}
 diff --git a/application/qmodem/files/usr/share/qmodem/modem_support.json b/application/qmodem/files/usr/share/qmodem/modem_support.json
 index f81971f..207a79f 100644
 --- a/application/qmodem/files/usr/share/qmodem/modem_support.json
