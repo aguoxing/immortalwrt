@@ -13,21 +13,22 @@ index eb9d532..680a662 100755
      local modem_root="${modem_path:-}"
      [ -n "$modem_root" ] || {
 diff --git a/application/qmodem/files/usr/share/qmodem/modem_dial.sh b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
-index 307b6ca..7b8119e 100755
+index 307b6ca..e4a6d28 100755
 --- a/application/qmodem/files/usr/share/qmodem/modem_dial.sh
 +++ b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
-@@ -756,6 +756,10 @@ set_if()
+@@ -756,6 +756,11 @@ set_if()
      #check if exist
      proto="dhcp"
      protov6="dhcpv6"
 +    if [ "$driver" = "ppp" ]; then
 +        proto="ppp"
 +        protov6="none"
++        ppp_chat_prepare
 +    fi
      case $manufacturer in
          "quectel")
              case $platform in
-@@ -939,6 +943,7 @@ set_if()
+@@ -939,6 +944,7 @@ set_if()
          target_netcard="$set_modem_netcard"
      fi
      [ -z "$target_netcard" ] && target_netcard="$set_modem_netcard"
@@ -35,7 +36,7 @@ index 307b6ca..7b8119e 100755
  
      #set led
      set_led "net" $modem_config $set_modem_netcard
-@@ -951,6 +956,18 @@ set_if()
+@@ -951,6 +957,17 @@ set_if()
      else
          uci set network.${interface_name}.ifname="${target_netcard}"
          uci set network.${interface_name}.device="${target_netcard}"
@@ -49,7 +50,6 @@ index 307b6ca..7b8119e 100755
 +            uci set network.${interface_name}.holdoff="10"
 +            uci set network.${interface_name}.ipv6="0"
 +            uci set network.${interface_name}.peerdns="1"
-+            ppp_chat_prepare
 +        fi
          uci set network.${interface_name}.modem_config="${modem_config}"
          if [ "$env4" -eq 1 ];then
@@ -64,7 +64,7 @@ index 307b6ca..7b8119e 100755
          "ncm")
              at_dial_monitor
              ;;
-@@ -1197,10 +1217,59 @@ hang()
+@@ -1197,10 +1217,60 @@ hang()
          "mhi")
              wwan_hang || return 1
              ;;
@@ -117,6 +117,7 @@ index 307b6ca..7b8119e 100755
 +    use_dev=$(ppp_port_select)
 +    m_debug "ppp_dial: proto=ppp dev=$use_dev apn=${apn:-<default>}"
 +    [ -c "$use_dev" ] || { m_debug "ppp_dial: $use_dev missing"; return 1; }
++    ppp_chat_prepare
 +    ifup "$interface_name" >/dev/null 2>&1
 +    while :; do sleep 10; done
 +}
