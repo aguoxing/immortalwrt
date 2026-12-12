@@ -13,7 +13,7 @@ index eb9d532..680a662 100755
      local modem_root="${modem_path:-}"
      [ -n "$modem_root" ] || {
 diff --git a/application/qmodem/files/usr/share/qmodem/modem_dial.sh b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
-index 307b6ca..e4a6d28 100755
+index 307b6ca..7c027bb 100755
 --- a/application/qmodem/files/usr/share/qmodem/modem_dial.sh
 +++ b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
 @@ -756,6 +756,11 @@ set_if()
@@ -32,7 +32,7 @@ index 307b6ca..e4a6d28 100755
          target_netcard="$set_modem_netcard"
      fi
      [ -z "$target_netcard" ] && target_netcard="$set_modem_netcard"
-+    [ "$driver" = "ppp" ] && target_netcard="$at_port"
++    [ "$driver" = "ppp" ] && target_netcard="$(ppp_port_select)"
  
      #set led
      set_led "net" $modem_config $set_modem_netcard
