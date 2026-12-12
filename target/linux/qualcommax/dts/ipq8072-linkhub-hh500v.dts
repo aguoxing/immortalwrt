@@ -401,7 +401,7 @@
 };
 
 &wifi {
-	status = "okay";
+	status = "disabled";
 
 	qcom,calibration-variant = "TCL-LINKHUB-HH500V";
 };
