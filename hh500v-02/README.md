@@ -1,27 +1,85 @@
-hh500v-02 baseline (2026-12-12 14:26) -> quiet final (15:00)
+hh500v-02: 1426 baseline (2026-12-12 14:26) -> quiet final (15:00)
+Tag: hh500v-02-final-20261212
+
+== What is on this branch ==
 
 - target/linux/qualcommax/image/ipq807x.mk: drop kmod-mhi-pci-generic from DEVICE_PACKAGES
   (mirrors vendor behaviour: stock rootfs ships mhi_pci_generic.ko.bak). MHI probe powered the
   SDX55 over PCIe, AT never answered, and the resulting error recovery rebooted the whole box.
+- target/linux/qualcommax/dts/ipq8072-linkhub-hh500v.dts: &wifi status="disabled" (02 radio OTP
+  chains < HH500V BDF, Q6 asserts and drags the modem down).
+- feeds.conf.default: add src-git qmodem https://github.com/FUjr/QModem.git;main so the feed used
+  by the two patches below is reproducible from a clean checkout.
 - hh500v-02/0001-qmodem-at-only-1402.patch: qmodem side changes (modem_scand AT-only branch for
   slots without a net device + 305a:1402 port rule with the correct AT port 1.2 + scan_pcie_usb_tty
   + fastat timeout). This is a mixed patch (feed repo + main repo), so apply the two halves:
-  git apply --include='target/linux/*' hh500v-02/0001-qmodem-at-only-1402.patch
-  git -C feeds/qmodem apply --exclude='target/linux/*' ../../hh500v-02/0001-qmodem-at-only-1402.patch
-- hh500v-02/0002-qmodem-cfun0-quiet.patch: boot-time "quiet modem" for this unit. Its SIM/radio
-  stack is broken (+CPIN: SIM failure, +CGSN: memory failure); with CFUN=1 the modem resets its
-  USB link every ~90s and drags the board into reboot. Measured: enable_dial=0 -> 3 -> 5 USB
-  disconnects in 180s; AT+CFUN=0 -> 8 -> 8 in 180s. The patch adds:
-    * usr/share/qmodem/modem_quiet.sh  - wait for /dev/ttyUSB2, send AT+CFUN=0 under the same
-      /var/lock/qmodem-at-*.lock as qmodem's at()/fastat(), then re-check every 30s and re-apply
-      if USB re-enumeration restores CFUN=1.
-    * etc/init.d/qmodem_quiet          - procd instance, START=98 (S98qmodem_quiet auto-linked).
-    * etc/config/qmodem                - main.enable_dial=0 (no dial attempts) and the
+    git apply --include='target/linux/*' hh500v-02/0001-qmodem-at-only-1402.patch
+    git -C feeds/qmodem apply --exclude='target/linux/*' ../../hh500v-02/0001-qmodem-at-only-1402.patch
+- hh500v-02/0002-qmodem-cfun0-quiet.patch: boot-time "quiet modem" for this unit. With CFUN=1 the
+  modem resets its USB link every ~90s and drags the board into reboot. Measured: enable_dial=0
+  -> 3 -> 5 USB disconnects in 180s; AT+CFUN=0 -> 8 -> 8 in 180s. The patch adds:
+    * usr/share/qmodem/modem_quiet.sh - wait for /dev/ttyUSB2 (max 120s), send AT+CFUN=0 under
+      the same /var/lock/qmodem-at-*.lock as qmodem's at()/fastat(), then re-check every 30s and
+      re-apply if USB re-enumeration restores CFUN=1.
+    * etc/init.d/qmodem_quiet         - procd instance, START=98 (S98qmodem_quiet auto-linked),
+      with respawn.
+    * etc/config/qmodem               - main.enable_dial=0 (no dial attempts) and the
       quiet_modem / quiet_at_port / quiet_delay / quiet_interval / quiet_wait_max /
       quiet_at_cmd / quiet_check_cmd knobs.
   Apply with: git -C feeds/qmodem apply ../../hh500v-02/0002-qmodem-cfun0-quiet.patch
   Disable at runtime: uci set qmodem.main.quiet_modem=0; uci commit qmodem; reboot
   (or /etc/init.d/qmodem_quiet stop). Re-enable dial with qmodem.main.enable_dial=1.
 
-Verified in the 15:00 image: squashfs contains etc/init.d/qmodem_quiet, etc/rc.d/S98qmodem_quiet,
+== Final verification (15:00 image, new slot mtd2, 06:34 boot) ==
+
+Squashfs contains etc/init.d/qmodem_quiet, etc/rc.d/S98qmodem_quiet,
 usr/share/qmodem/modem_quiet.sh and the new main options; MHI PCI generic driver still absent.
+Boot timeline (logread / dmesg):
+  24.66s   /dev/ttyUSB2 appears; qmodem_quiet waits 3s, then AT+CFUN=0 -> OK (06:34:58)
+  06:35:05 qmodem_network: cfg:3_1 current:0;target:0 (no dial)
+           added modem section=3_1 name=gm800-1402, at_port=/dev/ttyUSB2
+  57.26s   one-shot "usb 3-1: USB disconnect" (power-on self reset; the first CFUN=0 cannot
+           prevent it)
+  98.68s   re-enumeration
+  06:36:29 daemon re-check sees CFUN back at 1/4, re-applies AT+CFUN=0 -> OK
+  06:36:46 modem section re-added; no further USB disconnect up to 06:39:31 (~3 min)
+Conclusion: the 30s watchdog re-apply is what makes this unit stable; no image rebuild needed.
+Post-flash state: 305a:1402, three option ports, AT+ZSWITCH? = +ZSWITCH: x, no /dev/wwan*,
+lspci still shows 01:00.0 SDX55 without a driver (MHI intentionally not loaded).
+
+== SIM / AT port notes (corrected 15:44) ==
+
+- The 12-11 "qmodem can detect the modem but cannot read SIM" case WAS a code/config bug:
+  the AI-added "305a:1402": {"include": ["1.1"]} pinned the AT port to ttyUSB1, while the real
+  AT port is 1.2 -> /dev/ttyUSB2. Restoring the hh.ubi originals gave +CPIN: READY on ttyUSB2.
+  This is fixed here by 0001 (include: ["1.2"]); AT+ZSWITCH? answering on /dev/ttyUSB2 proves
+  the correct port is in use.
+- DO NOT read the 12-12 "+CPIN: SIM failure" / "+CGSN: +CME ERROR: memory failure" as proof of
+  a broken SIM stack: those replies came from the correct ttyUSB2 while the 15:00 image had
+  already applied AT+CFUN=0. CFUN=0 (minimum functionality) leaves the SIM interface
+  uninitialised, so +CPIN? errors in that state carry no diagnostic value.
+- To actually judge the SIM, open a short window (stop the daemon, restore CFUN, test, then
+  start the daemon again so CFUN=0 is re-applied):
+    /etc/init.d/qmodem_quiet stop
+    tom_modem -d /dev/ttyUSB2 -o a -c "AT+CFUN=1,1" -t 5
+    sleep 30
+    tom_modem -d /dev/ttyUSB2 -o a -c "AT+CPIN?" -t 5; tom_modem -d /dev/ttyUSB2 -o a -c "AT+CGSN" -t 5
+    /etc/init.d/qmodem_quiet start
+  +CPIN: READY -> SIM/card slot fine, PPP (01's proven ATD*99# route) is worth trying next.
+  Still SIM failure with CFUN=1 -> only then consider card slot / power / modem NVM
+  (AT+ZSWITCH=8 legacy) or an actual modem firmware package.
+- AT+ZSWITCH=x on this PCIe-form unit only changes the reported mode in NVM, not the USB
+  composition: pid stays 305a:1402 with three ports (M.2 CONFIG_3 hardware strapping).
+  Therefore 01's "switch back to 1421/QMI" method does NOT apply to 02. There is no RMNET/QMI
+  interface in the 1402 composition; the AT-only qmodem path is the only one that works.
+
+== Deliverables (E:\project\geek\web-uboot) ==
+
+  immortalwrt-hh500v-02-20261212-1500-factory.ubi      md5 cd1e00d8480389461561d7840390b25c
+  immortalwrt-hh500v-02-20261212-1500-sysupgrade.bin   md5 f00d63874ab37175093157210449f0db
+  immortalwrt-hh500v-02-20261212-1426-{factory.ubi,sysupgrade.bin}  rollback baseline
+  hh500v-01-20261212-1250-{factory.ubi,sysupgrade.bin} 01 final (tag hh500v-01-final-20261212)
+  hh.ubi                                               vendor baseline that can read SIM
+Flash the *-factory.ubi (UBI# header) via uBootKit; -squashfs-factory.bin (FIT) is rejected with
+invalid_factory_firmware. uBootKit "update and reboot" switches NAND slot: check whether the boot
+log shows "ubi0: attaching mtd2" (new slot) or mtd0 (old slot) before concluding a flash failed.
