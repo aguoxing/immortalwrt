@@ -506,7 +506,7 @@ define Device/tcl_linkhub-hh500v
 	SOC := ipq8072
 	IMAGES += factory.bin
 	IMAGE/factory.bin := append-ubi | qsdk-ipq-factory-nand
-	DEVICE_PACKAGES := ipq-wifi-tcl_linkhub-hh500v kmod-mhi-pci-generic \
+	DEVICE_PACKAGES := ipq-wifi-tcl_linkhub-hh500v \
 		kmod-mhi-wwan-ctrl kmod-mhi-wwan-mbim
 endef
 TARGET_DEVICES += tcl_linkhub-hh500v

@@ -1,0 +1,804 @@
+diff --git a/application/modem_scan/src/modem_scand.c b/application/modem_scan/src/modem_scand.c
+index 32e49fa..0e5e863 100644
+--- a/application/modem_scan/src/modem_scand.c
++++ b/application/modem_scan/src/modem_scand.c
+@@ -743,6 +743,78 @@ static void scan_pcie_wwan(const char *slot_path, struct scan_result *res)
+     }
+ }
+ 
++/*
++ * PCIe 模组（如 Foxconn SDX55 / Gosuncn GM801）的 AT 口往往挂在模组自己的
++ * USB 复合设备上（/dev/ttyUSB*），而 MHI 的 wwan0at0 并非每个固件都可用。
++ * 这里把现存 ttyUSB* 一并作为候选，由 ATI 探测来筛选，valid 的才进入
++ * valid_at_ports；顺序上排在 wwan 口之后，不影响原有优先级。
++ */
++/* 取 ttyUSBn 所属的 USB 设备名（如 "3-1"），失败返回 -1 */
++static int tty_parent_usbdev(const char *name, char *out, size_t len)
++{
++	char link[PATH_MAX], real[PATH_MAX], *p;
++
++	snprintf(link, sizeof(link), QMODEM_SYSFS_ROOT "/class/tty/%s/device", name);
++	if (!realpath(link, real))
++		return -1;
++	p = strrchr(real, '/');
++	if (!p)
++		return -1;
++	*p = '\0';
++	p = strrchr(real, '/');
++	if (!p)
++		return -1;
++	snprintf(out, len, "%s", p + 1);
++	return 0;
++}
++
++/* 该 USB 设备的任一接口是否已带 net 设备。
++ * 带 net = 它本身是 USB 数据模组（01 机的 GM800）；
++ * 不带 net = 只是 PCIe 模组的旁路 AT/DIAG 口（02 机的 SDX55）。
++ * 只有后者才能当作 pcie 槽位的 AT 候选，否则会把 USB 模组的 AT 口
++ * 错配到 PCIe 模组上（双模组机器上会凭空多出一个假 modem）。
++ */
++static int usbdev_has_net(const char *usbdev)
++{
++	char path[PATH_MAX], sub[PATH_MAX];
++	struct dirent *de;
++	DIR *d;
++	size_t n = strlen(usbdev);
++	int found = 0;
++
++	snprintf(path, sizeof(path), QMODEM_SYSFS_ROOT "/bus/usb/devices/%s", usbdev);
++	d = opendir(path);
++	if (!d)
++		return 0;
++	while ((de = readdir(d))) {
++		if (strncmp(de->d_name, usbdev, n) != 0 || de->d_name[n] != ':')
++			continue;
++		snprintf(sub, sizeof(sub), "%s/%s/net", path, de->d_name);
++		if (is_dir(sub)) {
++			found = 1;
++			break;
++		}
++	}
++	closedir(d);
++	return found;
++}
++
++static void scan_pcie_usb_tty(struct scan_result *res)
++{
++	for (int i = 0; i < 8; i++) {
++		char name[32], dev[32], usbdev[64];
++
++		snprintf(name, sizeof(name), "ttyUSB%d", i);
++		snprintf(dev, sizeof(dev), "/dev/%s", name);
++		if (!path_exists(dev) || sl_contains(&res->at_ports, dev))
++			continue;
++		if (tty_parent_usbdev(name, usbdev, sizeof(usbdev)) == 0 &&
++		    usbdev_has_net(usbdev))
++			continue;	/* 属于 USB 数据模组，不能当 PCIe 模组的 AT 口 */
++		sl_add(&res->at_ports, dev);
++	}
++}
++
+ static void scan_pcie_slot(const char *slot, struct scan_result *res)
+ {
+ 	char slot_path[256], path[512], short_slot[128];
+@@ -796,6 +868,7 @@ static void scan_pcie_slot(const char *slot, struct scan_result *res)
+ 	}
+ 
+ 	scan_pcie_wwan(slot_path, res);
++	scan_pcie_usb_tty(res);
+ }
+ 
+ static int at_command(const char *port, const char *cmd, int fast, int timeout, char *out, size_t out_len)
+@@ -1120,11 +1193,13 @@ static int add_modem(const char *slot, const char *slot_type)
+ 		goto out_fail;
+ 	}
+ 
+-	if (!res.net_devices.len) {
++	validate_ports(&res);
++	if (!res.net_devices.len && !(res.option_driver && res.valid_at_ports.len)) {
+ 		log_msg(LOG_L_INFO, "slot=%s type=%s has no net device yet", slot, slot_type);
+ 		goto out_fail;
+ 	}
+-	validate_ports(&res);
++	if (!res.net_devices.len)
++		log_msg(LOG_L_INFO, "slot=%s type=%s AT-only device (option ports, no net iface)", slot, slot_type);
+ 	if (!res.valid_at_ports.len) {
+ 		log_msg(LOG_L_INFO, "slot=%s type=%s has no valid AT port yet ports=%zu", slot, slot_type, res.at_ports.len);
+ 		goto out_fail;
+@@ -1694,7 +1769,7 @@ static void load_config_defaults(void)
+ 	const char *env_level;
+ 	g.scan_workers = 4;
+ 	g.at_probe_workers = 4;
+-	g.at_timeout_fast = 2;
++	g.at_timeout_fast = 5;
+ 	g.at_timeout_model = 8;
+ 	g.add_retry_delay = 8;
+ 	g.add_retry_max = 5;
+diff --git a/application/qmodem/files/etc/init.d/qmodem_network b/application/qmodem/files/etc/init.d/qmodem_network
+index 9e18f93..ff6f927 100755
+--- a/application/qmodem/files/etc/init.d/qmodem_network
++++ b/application/qmodem/files/etc/init.d/qmodem_network
+@@ -10,6 +10,13 @@ SCRIPT_DIR="/usr/share/qmodem"
+ #运行目录
+ MODEM_RUNDIR="/var/run/qmodem"
+ 
++# 直接查 procd，不要走 _procd_ubus_call：
++# 它会 json_dump + json_cleanup，把 rc.common 正在构建的 service 定义清空，
++# 导致 procd_close_service 提交出空对象 "ubus call service set { }"。
++_qmodem_service_list() {
++    ubus call service list "{\"name\":\"$service\",\"verbose\":true}"
++}
++
+ extra_command "reconfigure" "<modem_cfg> apply settings while respecting dial enable state"
+ extra_command "dial" "<modem_cfg> run dial script"
+ extra_command "hang" "<modem_cfg> run hang script"
+@@ -92,7 +99,7 @@ _update_modem()
+     if [ "$state" = "disabled" ] || [ "$enabled" = "0" ] || [ "$g_enabled" = "0" ] || [ "$force_stop" = "1" ];then
+         target=0
+     fi
+-    data=$(_procd_ubus_call list | jq -r  ".$service.instances.modem_$1")
++    data=$(_qmodem_service_list | jq -r  ".$service.instances.modem_$1")
+     [ "$data" == "null" ] && current_status=0 || current_status=1
+     logger -t qmodem_network "cfg:$1 current:$current_status;target:$target "
+     if [ "$current_status" != "$target" ];then
+@@ -126,6 +133,6 @@ _modem_status()
+ { 
+ 	local instances="modem_$1"
+ 	local data
+-    data=$(_procd_ubus_call list | jq  -r ".$service.instances.$instances")
++    data=$(_qmodem_service_list | jq  -r ".$service.instances.$instances")
+     [ "$data" == "null" ] && echo "$instances Not Running"  || echo "$data"
+ }
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_dial.sh b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
+index 307b6ca..329284e 100755
+--- a/application/qmodem/files/usr/share/qmodem/modem_dial.sh
++++ b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
+@@ -646,7 +646,7 @@ check_ip()
+         esac
+ 
+         if [ "$driver" = "mtk_pcie" ]; then
+-            mbim_port=$(echo "$at_port" | sed 's/at/mbim/g')
++            mbim_port=$(echo "$at_port" | sed 's/at/mbim/g'); [ -e "$mbim_port" ] || mbim_port=$(ls /dev/wwan*mbim* 2>/dev/null | head -1)
+             local config=$(umbim -d $mbim_port config)
+             ipaddr=$(echo "$config" | grep "ipv4address:" | awk '{print $2}' | cut -d'/' -f1)
+             ipaddr="$ipaddr $(echo "$config" | grep "ipv6address:" | awk '{print $2}' | cut -d'/' -f1)"
+@@ -1461,7 +1461,7 @@ at_dial()
+     m_debug "dial_cmd: $at_command; cgdcont_cmd: $cgdcont_command; ppp_auth_cmd: $ppp_auth_command"
+ 	case $driver in
+         "mtk_pcie")
+-            mbim_port=$(echo "$at_port" | sed 's/at/mbim/g')
++            mbim_port=$(echo "$at_port" | sed 's/at/mbim/g'); [ -e "$mbim_port" ] || mbim_port=$(ls /dev/wwan*mbim* 2>/dev/null | head -1)
+             [ -n "$apn" ] || apn="auto"
+         	rf_status=$(umbim -d  $mbim_port radio|sed -n 's/.*swradiostate: *//p')
+         	[ "$rf_status" = "off" ] && umbim -d  $mbim_port radio on
+@@ -1603,7 +1603,7 @@ ip_change_fm350()
+     local netmask="255.255.255.0"
+ 
+     if [ "$driver" = "mtk_pcie" ]; then
+-        mbim_port=$(echo "$at_port" | sed 's/at/mbim/g')
++        mbim_port=$(echo "$at_port" | sed 's/at/mbim/g'); [ -e "$mbim_port" ] || mbim_port=$(ls /dev/wwan*mbim* 2>/dev/null | head -1)
+ 
+         local config=$(umbim -d $mbim_port config)
+         ipv4_config=$(echo "$config" | grep "ipv4address:" | awk '{print $2}' | cut -d'/' -f1)
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_port_rule.json b/application/qmodem/files/usr/share/qmodem/modem_port_rule.json
+index 5771d75..600e7f5 100644
+--- a/application/qmodem/files/usr/share/qmodem/modem_port_rule.json
++++ b/application/qmodem/files/usr/share/qmodem/modem_port_rule.json
+@@ -1,148 +1,156 @@
+ {
+-    "modem_port_rule": {
+-        "usb": {
+-            "2c7c:0801": {
+-                "name": "rm520n-gl",
+-                "option_driver": 0,
+-                "include": [
+-                    "1.2",
+-                    "1.3",
+-                    "1.4"
+-                ],
+-                "voice_pcm_interface": "1.1"
+-            },
+-            "1782:4e00": {
+-                "name": "Air724UG",
+-                "option_driver": 0,
+-                "include": [
+-                    "1.0",
+-                    "1.3"
+-                ]
+-            },
+-            "305a:1421": {
+-                "name": "gm800",
+-                "mode": "qmi",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.1"
+-                ]
+-            },
+-            "305a:1404": {
+-                "name": "gm800",
+-                "mode": "rndis",
+-                "option_driver": 0,
+-                "include": [
+-                    "1.1"
+-                ]
+-            },
+-            "2dee:4d23": {
+-                "name": "srm825xeu",
+-                "mode": "ecm",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.1"
+-                ]
+-            },
+-            "2dee:4d38": {
+-                "name": "srm825xeu",
+-                "mode": "rndis",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.3"
+-                ]
+-            },
+-            "3466:3301": {
+-                "name": "mt5700m-cn",
+-                "option_driver": 1
+-            },
+-            "2c7c:8101": {
+-                "name": "rg801",
+-                "option_driver": 1
+-            },
+-            "1782:4039": {
+-                "name": "nu313-m2",
+-                "mode": "ecm",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2"
+-                ]
+-            },
+-            "1782:4038": {
+-                "name": "nu313-m2",
+-                "mode": "rndis",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2"
+-                ]
+-            },
+-            "1782:4040": {
+-                "name": "nu313-m2",
+-                "mode": "ncm",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2"
+-                ]
+-            },
+-            "3763:3c93": {
+-                "name": "nari-m601",
+-                "mode": "ecm",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.1"
+-                ]
+-            },
+-            "1782:4056": {
+-                "name": "TDTECH MH5000-82M",
+-                "mode": "rndis",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2"
+-                ]
+-            },
+-            "1782:4057": {
+-                "name": "TDTECH MH5000-82M",
+-                "mode": "ecm",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2"
+-                ]
+-            },
+-            "1782:4058": {
+-                "name": "TDTECH MH5000-82M",
+-                "mode": "ncm",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2"
+-                ]
+-            },
+-            "1e0e:9011": {
+-                "name": "simcom_a8200_serias",
+-                "mode": "rndis",
+-                "option_driver": 0,
+-                "include": [
+-                    "1.4",
+-                    "1.5"
+-                ]
+-            },
+-            "2c7c:0457": {
+-                "name": "AG598E-EU",
+-                "mode": "qmi",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2",
+-                    "1.7"
+-                ]
+-            },
+-            "05c6:90d5": {
+-                "name": "t99w368",
+-                "mode": "mbim",
+-                "option_driver": 1,
+-                "include": [
+-                    "1.2",
+-                    "1.3",
+-                    "1.5"
+-                ]
+-            }
+-        }
++  "modem_port_rule": {
++    "usb": {
++      "2c7c:0801": {
++        "name": "rm520n-gl",
++        "option_driver": 0,
++        "include": [
++          "1.2",
++          "1.3",
++          "1.4"
++        ],
++        "voice_pcm_interface": "1.1"
++      },
++      "1782:4e00": {
++        "name": "Air724UG",
++        "option_driver": 0,
++        "include": [
++          "1.0",
++          "1.3"
++        ]
++      },
++      "305a:1421": {
++        "name": "gm800",
++        "mode": "qmi",
++        "option_driver": 1,
++        "include": [
++          "1.1"
++        ]
++      },
++      "305a:1404": {
++        "name": "gm800",
++        "mode": "rndis",
++        "option_driver": 0,
++        "include": [
++          "1.1"
++        ]
++      },
++      "2dee:4d23": {
++        "name": "srm825xeu",
++        "mode": "ecm",
++        "option_driver": 1,
++        "include": [
++          "1.1"
++        ]
++      },
++      "2dee:4d38": {
++        "name": "srm825xeu",
++        "mode": "rndis",
++        "option_driver": 1,
++        "include": [
++          "1.3"
++        ]
++      },
++      "3466:3301": {
++        "name": "mt5700m-cn",
++        "option_driver": 1
++      },
++      "2c7c:8101": {
++        "name": "rg801",
++        "option_driver": 1
++      },
++      "1782:4039": {
++        "name": "nu313-m2",
++        "mode": "ecm",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      },
++      "1782:4038": {
++        "name": "nu313-m2",
++        "mode": "rndis",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      },
++      "1782:4040": {
++        "name": "nu313-m2",
++        "mode": "ncm",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      },
++      "3763:3c93": {
++        "name": "nari-m601",
++        "mode": "ecm",
++        "option_driver": 1,
++        "include": [
++          "1.1"
++        ]
++      },
++      "1782:4056": {
++        "name": "TDTECH MH5000-82M",
++        "mode": "rndis",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      },
++      "1782:4057": {
++        "name": "TDTECH MH5000-82M",
++        "mode": "ecm",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      },
++      "1782:4058": {
++        "name": "TDTECH MH5000-82M",
++        "mode": "ncm",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      },
++      "1e0e:9011": {
++        "name": "simcom_a8200_serias",
++        "mode": "rndis",
++        "option_driver": 0,
++        "include": [
++          "1.4",
++          "1.5"
++        ]
++      },
++      "2c7c:0457": {
++        "name": "AG598E-EU",
++        "mode": "qmi",
++        "option_driver": 1,
++        "include": [
++          "1.2",
++          "1.7"
++        ]
++      },
++      "05c6:90d5": {
++        "name": "t99w368",
++        "mode": "mbim",
++        "option_driver": 1,
++        "include": [
++          "1.2",
++          "1.3",
++          "1.5"
++        ]
++      },
++      "305a:1402": {
++        "name": "gm800-1402",
++        "mode": "qmi",
++        "option_driver": 1,
++        "include": [
++          "1.2"
++        ]
++      }
+     }
++  }
+ }
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_support.json b/application/qmodem/files/usr/share/qmodem/modem_support.json
+index f81971f..a14aa99 100644
+--- a/application/qmodem/files/usr/share/qmodem/modem_support.json
++++ b/application/qmodem/files/usr/share/qmodem/modem_support.json
+@@ -550,18 +550,27 @@
+                         "persists_reboot": false
+                     },
+                     "urc": {
+-        "sms": {
++                        "sms": {
+                             "firmware": "RM520NGLAAR03A03M4G",
+                             "usb_id": "2c7c:0801",
+                             "persistence": "reapply_after_reboot",
+                             "setup": "AT+CNMI=2,1,0,0,0",
+-          "prefix": "+CMTI:"
+-        },
+-        "voice": [
+-          { "id": "voice-ring", "prefix": "RING" },
+-          { "id": "voice-clcc", "prefix": "+CLCC:" },
+-          { "id": "voice-ended", "prefix": "NO CARRIER" }
+-        ]
++                            "prefix": "+CMTI:"
++                        },
++                        "voice": [
++                            {
++                                "id": "voice-ring",
++                                "prefix": "RING"
++                            },
++                            {
++                                "id": "voice-clcc",
++                                "prefix": "+CLCC:"
++                            },
++                            {
++                                "id": "voice-ended",
++                                "prefix": "NO CARRIER"
++                            }
++                        ]
+                     }
+                 },
+                 "pdp_index": "1",
+@@ -1391,22 +1400,22 @@
+                     "ecm"
+                 ]
+             },
+-            "me3630-w" :{
+-                "manufacturer" : "gosuncn",
+-                "platform" : "lte",
+-                "data_interface" : "usb",
+-                "pdp_index" : "1",
+-                "modes" : [
++            "me3630-w": {
++                "manufacturer": "gosuncn",
++                "platform": "lte",
++                "data_interface": "usb",
++                "pdp_index": "1",
++                "modes": [
+                     "ecm"
+                 ],
+-                "lte_band" : "1/3/5/8/38/39/40/41"
++                "lte_band": "1/3/5/8/38/39/40/41"
+             },
+-            "gm800" :{
++            "gm800": {
+                 "manufacturer_id": "305a",
+-                "manufacturer" : "gosuncn",
+-                "platform" : "qualcomm",
+-                "data_interface" : "usb",
+-                "pdp_index" : "1",
++                "manufacturer": "gosuncn",
++                "platform": "qualcomm",
++                "data_interface": "usb",
++                "pdp_index": "1",
+                 "wcdma_band": "1/2/3/4/5/8",
+                 "lte_band": "1/2/3/4/5/7/8/12/13/14/17/18/19/20/25/26/28/29/30/38/39/40/41/42/43/48/66/71",
+                 "nsa_band": "1/2/3/5/7/8/20/28/41/66/71/77/78/79",
+@@ -1416,10 +1425,38 @@
+                     "ecm",
+                     "mbim",
+                     "rndis"
+-                ]
++                ],
++                "id": "305a:1421"
++            },
++            "gm800-1402": {
++                "manufacturer_id": "305a",
++                "manufacturer": "gosuncn",
++                "platform": "qualcomm",
++                "data_interface": "usb",
++                "pdp_index": "1",
++                "wcdma_band": "1/2/3/4/5/8",
++                "lte_band": "1/2/3/4/5/7/8/12/13/14/17/18/19/20/25/26/28/29/30/38/39/40/41/42/43/48/66/71",
++                "nsa_band": "1/2/3/5/7/8/20/28/41/66/71/77/78/79",
++                "sa_band": "1/2/3/5/7/8/20/28/41/66/71/77/78/79",
++                "modes": [
++                    "qmi",
++                    "ecm",
++                    "mbim",
++                    "rndis"
++                ],
++                "id": "305a:1402"
+             }
+         },
+         "pcie": {
++            "gm801": {
++                "manufacturer": "gosuncn",
++                "platform": "qualcomm",
++                "data_interface": "pcie",
++                "pdp_index": "1",
++                "modes": [
++                    "mbim"
++                ]
++            },
+             "rm510q-gl": {
+                 "manufacturer": "quectel",
+                 "platform": "qualcomm",
+@@ -1927,11 +1964,11 @@
+                     "qmi"
+                 ]
+             },
+-            "gm800" :{
+-                "manufacturer" : "gosuncn",
+-                "platform" : "qualcomm",
+-                "data_interface" : "pcie",
+-                "pdp_index" : "1",
++            "gm800": {
++                "manufacturer": "gosuncn",
++                "platform": "qualcomm",
++                "data_interface": "pcie",
++                "pdp_index": "1",
+                 "wcdma_band": "1/2/3/4/5/8",
+                 "lte_band": "1/2/3/4/5/7/8/12/13/14/17/18/19/20/25/26/28/29/30/38/39/40/41/42/43/48/66/71",
+                 "nsa_band": "1/2/3/5/7/8/20/28/41/66/71/77/78/79",
+@@ -2170,4 +2207,4 @@
+             }
+         }
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_util.sh b/application/qmodem/files/usr/share/qmodem/modem_util.sh
+index b857986..f28e639 100755
+--- a/application/qmodem/files/usr/share/qmodem/modem_util.sh
++++ b/application/qmodem/files/usr/share/qmodem/modem_util.sh
+@@ -147,14 +147,14 @@ fastat()
+       if [ "$(uci get qmodem.main.at_tool 2>/dev/null)" == "1" ]; then
+         sms_tool_q -t 1 -d $at_port at "$atcmd"
+       else
+-        tom_modem -d $at_port -o a -c "$atcmd" -t 1
++        tom_modem -d $at_port -o a -c "$atcmd" -t 3
+       fi
+       return $?
+     }
+     if [ "$(uci get qmodem.main.at_tool 2>/dev/null)" == "1" ]; then
+      sms_tool_q -t 1 -d $at_port at "$atcmd" > "$response_file"
+     else
+-     tom_modem -d $at_port -o a -c "$atcmd" -t 1 > "$response_file"
++     tom_modem -d $at_port -o a -c "$atcmd" -t 3 > "$response_file"
+     fi
+     rc=$?
+     qmodem_record_testcase_file "fastat" "$atcmd" "$response_file" "$rc"
+@@ -165,7 +165,7 @@ fastat()
+   if [ "$(uci get qmodem.main.at_tool 2>/dev/null)" == "1" ]; then
+    sms_tool_q -t 1 -d $at_port at "$atcmd"
+   else
+-   tom_modem -d $at_port -o a -c "$atcmd" -t 1
++   tom_modem -d $at_port -o a -c "$atcmd" -t 3
+   fi
+ )
+ 
+diff --git a/application/tom_modem/src/ttydevice.c b/application/tom_modem/src/ttydevice.c
+index 7a243ea..3e2ec61 100644
+--- a/application/tom_modem/src/ttydevice.c
++++ b/application/tom_modem/src/ttydevice.c
+@@ -7,6 +7,11 @@ static int tty_set_device(PROFILE_T *profile, FDS_T *fds)
+     data_bits = profile->data_bits;
+     if (tcgetattr(fds->tty_fd, &tty) != 0)
+     {
++        /* MHI WWAN AT ports (e.g. /dev/wwan0at0) are character devices,
++         * not TTYs. tcgetattr() fails with ENOTTY on them. Such ports need
++         * no termios setup, so skip it and fall through to plain read/write. */
++        if (errno == ENOTTY)
++            return SUCCESS;
+         err_msg("Error getting tty attributes");
+         return COMM_ERROR;
+     }
+@@ -132,7 +137,117 @@ int tty_read(FILE *fdi, AT_MESSAGE_T *message, PROFILE_T *profile) {
+     return tty_read_keyword(fdi, message, NULL, profile);
+ }
+ 
++/* Read AT response from a non-TTY character device (e.g. MHI /dev/wwan0at0).
++ * Such ports have no termios line discipline: responses are terminated with
++ * CR (0x0D), not necessarily LF (0x0A). fgets() blocks waiting for LF and
++ * times out with COMM_ERROR. Read raw bytes, treat both CR and LF as a line
++ * terminator, and match the same keywords as the TTY path. */
++static int tty_read_keyword_char(FILE *fdi, AT_MESSAGE_T *message, char *key_word, PROFILE_T *profile) {
++    int fd = fileno(fdi);
++    char line[LINE_BUF] = {0};
++    size_t line_len = 0;
++    char *dynamic_buffer = NULL;
++    int buffer_size = 0;
++    int read_flag = 0;
++    time_t start_time = time(NULL);
++    int exitcode = TIMEOUT_WAITING_NEWLINE;
++
++    while (difftime(time(NULL), start_time) < profile->timeout) {
++        char chunk[256];
++        ssize_t n = read(fd, chunk, sizeof(chunk));
++        if (n > 0) {
++            ssize_t i;
++            for (i = 0; i < n; i++) {
++                char c = chunk[i];
++                if (c == (char)13 || c == (char)10) {   /* CR or LF */
++                    if (line_len > 0) {
++                        int matched = 0;
++                        line[line_len] = (char)0;
++                        read_flag = 1;
++                        dbg_msg("%s", line);
++                        if (message != NULL) {
++                            char *nb = realloc(dynamic_buffer, buffer_size + (int)line_len + 2);
++                            if (!nb) {
++                                free(dynamic_buffer);
++                                return BUFFER_OVERFLOW;
++                            }
++                            dynamic_buffer = nb;
++                            memcpy(dynamic_buffer + buffer_size, line, line_len);
++                            buffer_size += (int)line_len;
++                            dynamic_buffer[buffer_size++] = (char)10;
++                            dynamic_buffer[buffer_size] = (char)0;
++                        }
++                        if (strncmp(line, "OK", 2) == 0 ||
++                            strncmp(line, "ERROR", 5) == 0 ||
++                            strncmp(line, "+CMS ERROR:", 11) == 0 ||
++                            strncmp(line, "+CME ERROR:", 11) == 0 ||
++                            strncmp(line, "NO CARRIER", 10) == 0 ||
++                            (key_word != NULL && strncmp(line, key_word, strlen(key_word)) == 0)) {
++                            if (key_word != NULL && strncmp(line, key_word, strlen(key_word)) == 0) {
++                                dbg_msg("keyword found");
++                                exitcode = SUCCESS;
++                            } else if (key_word == NULL) {
++                                exitcode = SUCCESS;
++                            } else {
++                                exitcode = KEYWORD_NOT_MATCH;
++                            }
++                            matched = 1;
++                        }
++                        line_len = 0;
++                        if (matched)
++                            goto char_done;
++                        if (profile->greedy_read)
++                            start_time = time(NULL);
++                    }
++                } else {
++                    if (line_len < sizeof(line) - 1)
++                        line[line_len++] = c;
++                }
++            }
++        }
++        usleep(5000);
++    }
++
++char_done:
++    /* Flush an unterminated trailing line (some modems answer "OK" with no CR). */
++    if (line_len > 0) {
++        line[line_len] = (char)0;
++        read_flag = 1;
++        dbg_msg("%s", line);
++        if (message != NULL) {
++            char *nb = realloc(dynamic_buffer, buffer_size + (int)line_len + 1);
++            if (nb) {
++                dynamic_buffer = nb;
++                memcpy(dynamic_buffer + buffer_size, line, line_len);
++                buffer_size += (int)line_len;
++                dynamic_buffer[buffer_size] = (char)0;
++            }
++        }
++        if (key_word == NULL &&
++            (strncmp(line, "OK", 2) == 0 || strncmp(line, "ERROR", 5) == 0 ||
++             strncmp(line, "+CMS ERROR:", 11) == 0 || strncmp(line, "+CME ERROR:", 11) == 0 ||
++             strncmp(line, "NO CARRIER", 10) == 0))
++            exitcode = SUCCESS;
++    }
++    if (read_flag == 0)
++        exitcode = COMM_ERROR;
++
++    if (message != NULL) {
++        message->message = dynamic_buffer;
++        message->len = buffer_size;
++    } else {
++        free(dynamic_buffer);
++    }
++    return exitcode;
++}
++
+ int tty_read_keyword(FILE *fdi, AT_MESSAGE_T *message, char *key_word, PROFILE_T *profile) {
++    /* MHI WWAN AT ports are character devices, not TTYs: no termios, CR-terminated
++     * responses. Use the raw-byte reader; real TTYs keep the original fgets path. */
++    if (fdi != NULL && !isatty(fileno(fdi)))
++        return tty_read_keyword_char(fdi, message, key_word, profile);
++
++
+     char tmp[LINE_BUF] = {0};
+     char *dynamic_buffer = NULL;
+     int buffer_size = 0;
+diff --git a/target/linux/qualcommax/image/ipq807x.mk b/target/linux/qualcommax/image/ipq807x.mk
+index febceb2929..d507e2cfc9 100644
+--- a/target/linux/qualcommax/image/ipq807x.mk
++++ b/target/linux/qualcommax/image/ipq807x.mk
+@@ -506,7 +506,7 @@ define Device/tcl_linkhub-hh500v
+ 	SOC := ipq8072
+ 	IMAGES += factory.bin
+ 	IMAGE/factory.bin := append-ubi | qsdk-ipq-factory-nand
+-	DEVICE_PACKAGES := ipq-wifi-tcl_linkhub-hh500v kmod-mhi-pci-generic \
++	DEVICE_PACKAGES := ipq-wifi-tcl_linkhub-hh500v \
+ 		kmod-mhi-wwan-ctrl kmod-mhi-wwan-mbim
+ endef
+ TARGET_DEVICES += tcl_linkhub-hh500v
