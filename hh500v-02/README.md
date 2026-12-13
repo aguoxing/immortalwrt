@@ -15,22 +15,24 @@ Tag: hh500v-02-final-20261212
   + fastat timeout). This is a mixed patch (feed repo + main repo), so apply the two halves:
     git apply --include='target/linux/*' hh500v-02/0001-qmodem-at-only-1402.patch
     git -C feeds/qmodem apply --exclude='target/linux/*' ../../hh500v-02/0001-qmodem-at-only-1402.patch
-- hh500v-02/0002-qmodem-cfun0-quiet.patch: boot-time "quiet modem" for this unit. With CFUN=1 the
-  modem resets its USB link every ~90s and drags the board into reboot. Measured: enable_dial=0
-  -> 3 -> 5 USB disconnects in 180s; AT+CFUN=0 -> 8 -> 8 in 180s. The patch adds:
-    * usr/share/qmodem/modem_quiet.sh - wait for /dev/ttyUSB2 (max 120s), send AT+CFUN=0 under
-      the same /var/lock/qmodem-at-*.lock as qmodem's at()/fastat(), then re-check every 30s and
-      re-apply if USB re-enumeration restores CFUN=1.
-    * etc/init.d/qmodem_quiet         - procd instance, START=98 (S98qmodem_quiet auto-linked),
-      with respawn.
-    * etc/config/qmodem               - main.enable_dial=0 (no dial attempts) and the
-      quiet_modem / quiet_at_port / quiet_delay / quiet_interval / quiet_wait_max /
-      quiet_at_cmd / quiet_check_cmd knobs.
-  Apply with: git -C feeds/qmodem apply ../../hh500v-02/0002-qmodem-cfun0-quiet.patch
-  Disable at runtime: uci set qmodem.main.quiet_modem=0; uci commit qmodem; reboot
-  (or /etc/init.d/qmodem_quiet stop). Re-enable dial with qmodem.main.enable_dial=1.
+- hh500v-02/0003-qmodem-ppp-dial.patch: 01's PPP dial logic, ported to this unit (0002 quiet
+  watchdog removed on 2026-12-13 at the owner's request). Adds:
+    * generic.sh   - get_driver() honours qmodem.<section>.force_driver (same as 01).
+    * modem_dial.sh- ppp_dial / ppp_hang / ppp_chat_prepare / ppp_port_select, dial+hange
+      dispatch, and set_if() writing proto=ppp, device=/dev/ttyUSB2, pppd_options=115200,
+      persist=1 maxfail=0 holdoff=10 ipv6=0 peerdns=1 auto=0.
+    * modem_hook.sh- post_init fills force_driver=ppp / pdp_type=ip / apn=ctnet for name
+      gm800-1402 when unset (never overwrites user values).
+    * modem_support.json - gm800-1402 modes += ppp.
+    * etc/config/qmodem  - enable_dial back to 1 (no quiet_* knobs, no qmodem_quiet service).
+  Apply with: git -C feeds/qmodem apply ../../hh500v-02/0003-qmodem-ppp-dial.patch
+  Ordering on a clean feeds/qmodem checkout:
+    0001 (qmodem half) -> 0003
+  NOTE: this unit's AT port and PPP data port are the SAME ttyUSB2 (1402 = DIAG + invalid +
+  AT-MODEM), unlike 01 (AT=ttyUSB1, PPP=ttyUSB2). Any qmodem/LuCI AT read while pppd owns the
+  port lands in the PPP byte stream; expect link flaps if status polling is triggered.
 
-== Final verification (15:00 image, new slot mtd2, 06:34 boot) ==
+== Final verification (15:00 quiet image — historical; 0002 removed 2026-12-13) ==
 
 Squashfs contains etc/init.d/qmodem_quiet, etc/rc.d/S98qmodem_quiet,
 usr/share/qmodem/modem_quiet.sh and the new main options; MHI PCI generic driver still absent.
@@ -83,3 +85,21 @@ lspci still shows 01:00.0 SDX55 without a driver (MHI intentionally not loaded).
 Flash the *-factory.ubi (UBI# header) via uBootKit; -squashfs-factory.bin (FIT) is rejected with
 invalid_factory_firmware. uBootKit "update and reboot" switches NAND slot: check whether the boot
 log shows "ubi0: attaching mtd2" (new slot) or mtd0 (old slot) before concluding a flash failed.
+
+== 2026-12-13: quiet watchdog dropped, 01 PPP dial enabled ==
+
+Owner decision: drop the boot-time quiet settings/scripts, use 01's dial logic, rebuild.
+
+- No quiet_* option and no qmodem_quiet service/script exist in this image any more; qmodem will
+  dial (PPP), which puts the modem online (CFUN=1) and starts the radio. Every measured CFUN=1
+  session on this unit ended in "usb 3-1: USB disconnect" after ~75-90 s, then a fixed ~42 s
+  re-enumeration window, repeating.
+- post_init fills force_driver=ppp / pdp_type=ip / apn=ctnet for name gm800-1402 when unset, so
+  the first boot after flashing dials ATD*99***1# on /dev/ttyUSB2 without manual config.
+    change APN: uci set qmodem.3_1.apn='<apn>'; uci commit qmodem; /etc/init.d/qmodem restart
+    stop dial : uci set qmodem.main.enable_dial=0; uci commit qmodem; reboot
+- Silencing by hand (watchdog is gone, so it has to be manual now):
+    uci set qmodem.main.enable_dial=0; uci commit qmodem
+    /etc/init.d/qmodem_network stop; killall modem_dial.sh; killall modem_scand
+    tom_modem -d /dev/ttyUSB2 -o a -c "AT+CFUN=0" -t 5
+  Keep the 1500 quiet factory.ubi at hand as the rollback image for dial tests.

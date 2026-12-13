@@ -1,0 +1,162 @@
+diff --git a/application/qmodem/files/usr/share/qmodem/generic.sh b/application/qmodem/files/usr/share/qmodem/generic.sh
+index eb9d532..680a662 100755
+--- a/application/qmodem/files/usr/share/qmodem/generic.sh
++++ b/application/qmodem/files/usr/share/qmodem/generic.sh
+@@ -347,6 +347,9 @@ add_ca_info() {
+ 
+ get_driver()
+ {
++    local forced_driver
++    forced_driver=$(uci -q get "qmodem.${modem_config:-$config_section}.force_driver" 2>/dev/null)
++    [ -n "$forced_driver" ] && { echo "$forced_driver"; return; }
+     local mode=""
+     local modem_root="${modem_path:-}"
+     [ -n "$modem_root" ] || {
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_dial.sh b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
+index 329284e..911596e 100755
+--- a/application/qmodem/files/usr/share/qmodem/modem_dial.sh
++++ b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
+@@ -756,6 +756,11 @@ set_if()
+     #check if exist
+     proto="dhcp"
+     protov6="dhcpv6"
++    if [ "$driver" = "ppp" ]; then
++        proto="ppp"
++        protov6="none"
++        ppp_chat_prepare
++    fi
+     case $manufacturer in
+         "quectel")
+             case $platform in
+@@ -939,6 +944,7 @@ set_if()
+         target_netcard="$set_modem_netcard"
+     fi
+     [ -z "$target_netcard" ] && target_netcard="$set_modem_netcard"
++    [ "$driver" = "ppp" ] && target_netcard="$(ppp_port_select)"
+ 
+     #set led
+     set_led "net" $modem_config $set_modem_netcard
+@@ -951,6 +957,18 @@ set_if()
+     else
+         uci set network.${interface_name}.ifname="${target_netcard}"
+         uci set network.${interface_name}.device="${target_netcard}"
++        if [ "$driver" = "ppp" ]; then
++            uci del network.${interface_name}.ifname 2>/dev/null
++            uci set network.${interface_name}.auto="0"
++            uci set network.${interface_name}.connect="/tmp/qmodem-${modem_config}-connect"
++            uci set network.${interface_name}.pppd_options="115200"
++            uci set network.${interface_name}.pppname="ppp0"
++            uci set network.${interface_name}.persist="1"
++            uci set network.${interface_name}.maxfail="0"
++            uci set network.${interface_name}.holdoff="10"
++            uci set network.${interface_name}.ipv6="0"
++            uci set network.${interface_name}.peerdns="1"
++        fi
+         uci set network.${interface_name}.modem_config="${modem_config}"
+         if [ "$env4" -eq 1 ];then
+             uci set network.${interface_name}.proto="${proto}"
+@@ -1077,6 +1095,9 @@ dial(){
+         "mhi")
+             mhi_dial
+             ;;
++        "ppp")
++            ppp_dial
++            ;;
+         "ncm")
+             at_dial_monitor
+             ;;
+@@ -1197,10 +1218,60 @@ hang()
+         "mhi")
+             wwan_hang || return 1
+             ;;
++        "ppp")
++            ppp_hang
++            ;;
+     esac
+     flush_if
+ }
+ 
++# ---- PPP backend (Gosuncn GM800/GM801: USB QMI channel does not answer) ----
++# 该模组 cdc-wdm0 存在但 QMI 不响应(QmiWwanInit timeout)，数据只能走 ATD*99#。
++# PPP 交给 netifd 的 ppp 协议托管(pppd persist)，路由/DNS/防火墙随接口一起走。
++ppp_chat_prepare()
++{
++    local f="/tmp/qmodem-${modem_config}-connect"
++    local apn_use="${apn:-ctnet}"
++    cat > "$f" <<CHATEOF
++#!/bin/sh
++exec /usr/sbin/chat -t 40 -v \\
++  '' 'AT' \\
++  OK 'ATE0' \\
++  OK 'AT+CGDCONT=1,"IP","$apn_use"' \\
++  OK 'ATD*99***1#' \\
++  CONNECT
++CHATEOF
++    chmod +x "$f"
++}
++
++ppp_port_select()
++{
++    local dev="$at_port"
++    case "$manufacturer" in
++        gosuncn) [ -c /dev/ttyUSB2 ] && dev=/dev/ttyUSB2 ;;
++    esac
++    [ -c "$dev" ] || dev="$at_port"
++    echo "$dev"
++}
++
++ppp_hang()
++{
++    m_debug "ppp_hang: ifdown $interface_name"
++    ifdown "$interface_name" >/dev/null 2>&1
++    rm -f "/tmp/qmodem-${modem_config}-connect"
++}
++
++ppp_dial()
++{
++    local use_dev
++    use_dev=$(ppp_port_select)
++    m_debug "ppp_dial: proto=ppp dev=$use_dev apn=${apn:-<default>}"
++    [ -c "$use_dev" ] || { m_debug "ppp_dial: $use_dev missing"; return 1; }
++    ppp_chat_prepare
++    ifup "$interface_name" >/dev/null 2>&1
++    while :; do sleep 10; done
++}
++
+ mbim_dial(){
+     if [ -z "$apn" ];then
+         apn="auto"
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_hook.sh b/application/qmodem/files/usr/share/qmodem/modem_hook.sh
+index a08c666..5fdd8bb 100755
+--- a/application/qmodem/files/usr/share/qmodem/modem_hook.sh
++++ b/application/qmodem/files/usr/share/qmodem/modem_hook.sh
+@@ -10,6 +10,15 @@ case $init_type in
+         # pre-add at commands
+         cfg_prefix="post_init"
+         debug_subject="post_init"
++        # ---- hh500v-02 board defaults: GM801(305a:1402, AT-only) 走 PPP 拨号 ----
++        if [ "$(uci -q get "qmodem.$config_section.name")" = "gm800-1402" ] &&
++           [ -z "$(uci -q get "qmodem.$config_section.force_driver")" ]; then
++            uci set "qmodem.$config_section.force_driver=ppp"
++            uci set "qmodem.$config_section.pdp_type=ip"
++            [ -n "$(uci -q get "qmodem.$config_section.apn")" ] ||
++                uci set "qmodem.$config_section.apn=ctnet"
++            uci commit qmodem
++        fi
+ 		if [ -x /usr/sbin/qmodem-settings ]; then
+ 			use_ubus=$(uci -q get "qmodem.$config_section.use_ubus")
+ 			use_ubus=${use_ubus:-1}
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_support.json b/application/qmodem/files/usr/share/qmodem/modem_support.json
+index a14aa99..88ca87d 100644
+--- a/application/qmodem/files/usr/share/qmodem/modem_support.json
++++ b/application/qmodem/files/usr/share/qmodem/modem_support.json
+@@ -1442,7 +1442,8 @@
+                     "qmi",
+                     "ecm",
+                     "mbim",
+-                    "rndis"
++                    "rndis",
++                    "ppp"
+                 ],
+                 "id": "305a:1402"
+             }
