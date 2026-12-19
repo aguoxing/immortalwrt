@@ -13,6 +13,11 @@ PKG_FLAGS:=nonshared
 
 include $(INCLUDE_DIR)/package.mk
 
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(CP) ./board-tcl_linkhub-hh500v.ipq8074 $(PKG_BUILD_DIR)/
+endef
+
 define Build/Compile
 endef
 
