@@ -91,16 +91,44 @@
 		};
 	};
 
-	sd_pwrseq: sd-pwrseq {
-		compatible = "mmc-pwrseq-simple";
+	sd_vcc: regulator-sd-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "sd_vcc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
 		/*
-		 * gpio66 drives the SD LDO enable, active high in the vendor DTS
-		 * (sd-ldo-gpios = <&tlmm 66 GPIO_ACTIVE_HIGH>).
-		 * mmc-pwrseq-simple deasserts reset-gpios after power-on, so the
-		 * line must be ACTIVE_LOW here to leave the LDO enabled.
+		 * gpio66 is the external SD LDO enable (vendor:
+		 * sd-ldo-gpios = <&tlmm 66 GPIO_ACTIVE_HIGH>, pinctrl
+		 * output-low at boot). Let the mmc core switch it through
+		 * vmmc-supply instead of an mmc-pwrseq hack.
 		 */
-		reset-gpios = <&tlmm 66 GPIO_ACTIVE_LOW>;
-		post-power-on-delay-ms = <200>;
+		gpio = <&tlmm 66 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/*
+	 * EXPERIMENT: gpio50 is left out-high by the bootchain and is
+	 * referenced by neither vendor nor mainline DTS. The USB3.0 hub
+	 * that fans out to the external USB-A port, the SATA bridge
+	 * connector and the two 5G M.2 slots (see UMD6000 spec: all four
+	 * hang off one USB) is dead, so try gpio50 as its power/enable,
+	 * assumed ACTIVE_LOW (bootchain leaves it high = disabled).
+	 * Force it low and always-on to bring the hub rail up.
+	 */
+	usb_hub_pwr: regulator-usb-hub-pwr {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_hub_pwr";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		/*
+		 * Active-low enable: with GPIO_ACTIVE_HIGH the driver drives
+		 * logical 0 on enable = physical LOW (the fixed regulator
+		 * ignores the GPIO active-low flag when enable-active-high is
+		 * present, so encode the polarity this way instead).
+		 */
+		gpio = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		regulator-always-on;
+		regulator-boot-on;
 	};
 };
 
@@ -476,5 +504,5 @@
 	pinctrl-names = "default";
 	bus-width = <4>;
 	cd-gpios = <&tlmm 62 GPIO_ACTIVE_LOW>;
-	mmc-pwrseq = <&sd_pwrseq>;
+	vmmc-supply = <&sd_vcc>;
 };
