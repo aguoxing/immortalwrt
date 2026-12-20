@@ -140,10 +140,24 @@ ipq807x_setup_macs()
 	[ -n "$label_mac" ] && ucidef_set_label_macaddr $label_mac
 }
 
+ipq807x_setup_wireless()
+{
+	local board="$1"
+
+	case "$board" in
+	tcl,linkhub-hh500v)
+		ucidef_set_wireless 2g 'HH500v' psk2 'hh500v@wifi'
+		ucidef_set_wireless 5g 'HH500v_5G' psk2 'hh500v@wifi'
+		ucidef_set_country CN
+		;;
+	esac
+}
+
 board_config_update
 board=$(board_name)
 ipq807x_setup_interfaces $board
 ipq807x_setup_macs $board
+ipq807x_setup_wireless $board
 board_config_flush
 
 exit 0
