@@ -99,10 +99,6 @@ for (let phy_name, phy in wlan) {
 
 		band_name = lc(band_name);
 
-		let def_ssid = band_name == "5g" ? "HH500v_5G" : "HH500v";
-		let def_encryption = "psk2";
-		let def_key = "hh500v@wifi";
-
 		let country, encryption, defaults, num_global_macaddr;
 		if (band_name == '6g') {
 			country = '00';
@@ -138,9 +134,9 @@ set ${si}=wifi-iface
 set ${si}.device='${name}'
 set ${si}.network='lan'
 set ${si}.mode='ap'
-set ${si}.ssid='${def_ssid}'
-set ${si}.encryption='${def_encryption}'
-set ${si}.key='${def_key}'
+set ${si}.ssid='${defaults?.ssid || "ImmortalWrt"}'
+set ${si}.encryption='${defaults?.encryption || encryption}'
+set ${si}.key='${defaults?.key || ""}'
 set ${si}.disabled='0'
 
 `);
