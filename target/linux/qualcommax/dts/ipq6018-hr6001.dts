@@ -107,29 +107,12 @@
 	};
 
 	/*
-	 * EXPERIMENT: gpio50 is left out-high by the bootchain and is
-	 * referenced by neither vendor nor mainline DTS. The USB3.0 hub
-	 * that fans out to the external USB-A port, the SATA bridge
-	 * connector and the two 5G M.2 slots (see UMD6000 spec: all four
-	 * hang off one USB) is dead, so try gpio50 as its power/enable,
-	 * assumed ACTIVE_LOW (bootchain leaves it high = disabled).
-	 * Force it low and always-on to bring the hub rail up.
+	 * NOTE: a gpio50 fixed-regulator experiment (assumed USB3 hub power
+	 * enable) was tried and showed no effect on GL3510 hub enumeration,
+	 * so it was removed; gpio50 stays at bootchain default. The GL3510
+	 * (U6248) hub power comes from the CN3 device (12V -> DVDD_USB) per
+	 * the UMD6000 schematic.
 	 */
-	usb_hub_pwr: regulator-usb-hub-pwr {
-		compatible = "regulator-fixed";
-		regulator-name = "usb_hub_pwr";
-		regulator-min-microvolt = <5000000>;
-		regulator-max-microvolt = <5000000>;
-		/*
-		 * Active-low enable: with GPIO_ACTIVE_HIGH the driver drives
-		 * logical 0 on enable = physical LOW (the fixed regulator
-		 * ignores the GPIO active-low flag when enable-active-high is
-		 * present, so encode the polarity this way instead).
-		 */
-		gpio = <&tlmm 50 GPIO_ACTIVE_HIGH>;
-		regulator-always-on;
-		regulator-boot-on;
-	};
 };
 
 &blsp1_uart3 {
